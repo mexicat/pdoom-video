@@ -178,27 +178,65 @@ export function scaleContext2D(c: CanvasRenderingContext2D, s: number) {
   return c;
 }
 
+// Layer2D doesn't upload into an sRGB texture: in Chromium (measured on Linux, ANGLE GL, NVIDIA) a canvas
+// uploaded into SRGB8_ALPHA8 storage takes a slow path, ~21 ms for 1920x1080 against ~1 ms into RGBA8, and
+// scenes upload their layers every sub-frame. The canvas goes into a plain RGBA8 texture and a pass decodes
+// it to linear, texel for texel, into a float target: the values the sRGB texture gave when sampled,
+// filtered in linear as before.
+let layerRenderer: THREE.WebGLRenderer | null = null;
+/** The renderer Layer2D.upload() decodes with (the Engine sets it in its constructor). */
+export function setLayerRenderer(r: THREE.WebGLRenderer) { layerRenderer = r; }
+let decodePass: FSPass | null = null;
+function srgbDecodePass() {
+  return (decodePass ??= new FSPass(/* glsl */ `
+    uniform sampler2D src;
+    void main() {
+      vec4 c = texelFetch(src, ivec2(gl_FragCoord.xy), 0);
+      vec3 lo = c.rgb / 12.92, hi = pow((c.rgb + 0.055) / 1.055, vec3(2.4));
+      fragColor = vec4(mix(hi, lo, vec3(lessThanEqual(c.rgb, vec3(0.04045)))), c.a);
+    }`, { src: { value: null } }));
+}
+
 /**
- * A 1920x1080 (logical) Canvas2D surface uploaded as an sRGB texture (decoded to linear when sampled).
+ * A 1920x1080 (logical) Canvas2D surface uploaded as a texture of linear colour (the canvas is sRGB).
  * Draw in CSS pixels with origin top-left. Call `upload()` after drawing each frame.
  * The backing canvas is SCALE times larger (`canvas.width` = w*SCALE); the context is pre-scaled
  * (see scaleContext2D), so drawing code works in logical px at every output scale.
+ * Set `decode = false` for a layer that carries data rather than colour (the canvas values as they are).
  */
 export class Layer2D {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
-  texture: THREE.CanvasTexture;
+  /** false: upload() returns the canvas values undecoded (what `texture.colorSpace = NoColorSpace` used to do). */
+  decode = true;
+  /** The canvas as uploaded (8-bit, not decoded). */
+  raw: THREE.CanvasTexture;
+  /** The layer decoded to linear colour (made on the first decoding upload). */
+  private lin: THREE.WebGLRenderTarget | null = null;
+  /** The texture upload() fills: stable for the life of the layer, so it can go into a uniform once. */
+  get texture(): THREE.Texture { return this.decode ? this.linRT().texture : this.raw; }
   /** `scale`: backing px per drawing px (default SCALE; pass 1 for a deliberately low-res layer, e.g. a soft glow). */
   constructor(public w = W, public h = H, scale = SCALE) {
     this.canvas = document.createElement('canvas');
     this.canvas.width = Math.round(w * scale);
     this.canvas.height = Math.round(h * scale);
     this.ctx = scaleContext2D(this.canvas.getContext('2d')!, scale);
-    this.texture = new THREE.CanvasTexture(this.canvas);
-    this.texture.colorSpace = THREE.SRGBColorSpace;
-    this.texture.minFilter = THREE.LinearFilter;
-    this.texture.generateMipmaps = false;
-    this.texture.flipY = true;
+    this.raw = new THREE.CanvasTexture(this.canvas);
+    this.raw.colorSpace = THREE.NoColorSpace;
+    this.raw.minFilter = this.raw.magFilter = THREE.LinearFilter;
+    this.raw.generateMipmaps = false;
+    this.raw.flipY = true;
+  }
+  private linRT() {
+    if (!this.lin) {
+      // float (exact) where float targets filter; half float otherwise
+      const floatLinear = !!layerRenderer?.getContext().getExtension('OES_texture_float_linear');
+      this.lin = new THREE.WebGLRenderTarget(this.canvas.width, this.canvas.height, {
+        type: floatLinear ? THREE.FloatType : THREE.HalfFloatType, format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, generateMipmaps: false,
+      });
+    }
+    return this.lin;
   }
   clear(color?: string) {
     const c = this.ctx;
@@ -210,7 +248,20 @@ export class Layer2D {
     if (color) { c.fillStyle = color; c.fillRect(0, 0, this.w, this.h); }
     else c.clearRect(0, 0, this.w, this.h);
   }
-  upload() { this.texture.needsUpdate = true; return this.texture; }
+  /** Upload the canvas (and decode it to linear, unless `decode` is off); returns `texture`. */
+  upload(): THREE.Texture {
+    this.raw.needsUpdate = true;
+    if (!this.decode) return this.raw;
+    const r = layerRenderer;
+    if (!r) throw new Error('Layer2D.upload: no renderer (setLayerRenderer is called by the Engine)');
+    const lin = this.linRT();
+    const prev = r.getRenderTarget(), face = r.getActiveCubeFace(), level = r.getActiveMipmapLevel();
+    const p = srgbDecodePass();
+    p.u.src!.value = this.raw;
+    p.render(r, lin);
+    r.setRenderTarget(prev, face, level);
+    return lin.texture;
+  }
 }
 
 /** Clear a render target to a linear colour. */

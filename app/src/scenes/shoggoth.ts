@@ -151,7 +151,7 @@ export default class Shoggoth extends Scene {
   private bandX = -1000; private bandW = 130; private bandOn = 0; private trailK = 0;
 
   override async init() {
-    this.textL.texture.colorSpace = THREE.NoColorSpace;
+    this.textL.decode = false;
     const { lyrics: ly, audio: au } = this.ctx;
     this.pdoom = new PDoom(ly);
     this.L1 = ly.get('shoggoth');
