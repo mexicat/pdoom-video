@@ -315,7 +315,7 @@ export default class Bureau extends Scene {
     const { lyrics, audio } = this.ctx;
     this.pdoom = new PDoom(lyrics);
 
-    this.ink.texture.colorSpace = THREE.NoColorSpace;
+    this.ink.decode = false;
     const find = (l: Line, q: string, from = 0) => l.words.slice(from).find((w) => norm(w.w).startsWith(norm(q))) ?? l.words[Math.min(from, l.words.length - 1)]!;
     this.L1 = lyrics.get('safe enough');
     this.L2 = lyrics.get('Forward MLP');
